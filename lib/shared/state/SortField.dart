@@ -1,0 +1,1 @@
+enum SortField { time, lane, speed, sensorName }
