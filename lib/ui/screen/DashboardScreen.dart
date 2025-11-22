@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:chronos/core/service/SpeedDataService.dart';
+import 'package:chronos/core/service/LocalGpsSpeedService.dart';
+import 'package:chronos/core/service/AmbientTemperatureService.dart';
 import 'package:chronos/core/theme/StatsGradients.dart';
 import 'package:chronos/shared/model/LaneStats.dart';
 import 'package:chronos/shared/model/RecentDataTable.dart';
@@ -35,6 +37,14 @@ class _DashboardScreenState extends State<DashboardScreen>
   bool _isSimulationRunning = false; // Simulation state
   late SensorSelectionState _sensorSelectionState;
 
+  // Device sensor services
+  LocalGpsSpeedService? _gpsService;
+  StreamSubscription? _gpsServiceSub;
+  AmbientTemperatureService? _tempService;
+  StreamSubscription<double?>? _tempSub;
+  double? _currentAmbientTemp;
+  bool _useDeviceSensors = false; // default off
+
   late AnimationController _refreshController;
 
   @override
@@ -58,6 +68,55 @@ class _DashboardScreenState extends State<DashboardScreen>
     });
 
     _startSimulation();
+  }
+
+  Future<void> _enableDeviceSensors(bool enable) async {
+    if (enable) {
+      // Pause API fetching
+      _speedService.pause();
+
+      // Start GPS service
+  _gpsService = LocalGpsSpeedService(windowSize: 5, sensorName: 'Device GPS', lane: Lane.Left);
+      try {
+        await _gpsService!.start();
+        _gpsServiceSub = _gpsService!.speedDataStream.listen((sd) {
+          // Forward local speed data to central service
+          _speedService.addLocalSpeedData(sd);
+        });
+      } catch (e) {
+        // ignore errors for now
+      }
+
+      // Start ambient temperature polling
+      _tempService = AmbientTemperatureService();
+      _tempSub = _tempService!.temperatureStream(interval: const Duration(seconds: 2)).listen((t) {
+        setState(() {
+          _currentAmbientTemp = t;
+        });
+      });
+
+      setState(() {
+        _useDeviceSensors = true;
+      });
+    } else {
+      // Stop gps and temp services
+      await _gpsServiceSub?.cancel();
+      _gpsServiceSub = null;
+      await _gpsService?.stop();
+      _gpsService = null;
+
+      await _tempSub?.cancel();
+      _tempSub = null;
+      _tempService = null;
+      _currentAmbientTemp = null;
+
+      // Resume API fetching (if desired)
+      _speedService.resume();
+
+      setState(() {
+        _useDeviceSensors = false;
+      });
+    }
   }
 
   void _updateStats() {
@@ -227,6 +286,27 @@ class _DashboardScreenState extends State<DashboardScreen>
                       color: Colors.white,
                     ),
                   ),
+                ),
+                const SizedBox(width: 12),
+                // Device sensors toggle
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Row(
+                      children: [
+                        const Text('Device Sensors', style: TextStyle(fontSize: 12)),
+                        const SizedBox(width: 6),
+                        Switch(
+                          value: _useDeviceSensors,
+                          onChanged: (v) async {
+                            await _enableDeviceSensors(v);
+                          },
+                        ),
+                      ],
+                    ),
+                    if (_currentAmbientTemp != null)
+                      Text('${_currentAmbientTemp!.toStringAsFixed(1)} °C', style: const TextStyle(fontSize: 12)),
+                  ],
                 ),
               ],
             ),
