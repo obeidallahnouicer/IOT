@@ -1,6 +1,16 @@
-import 'package:chronos/ui/screen/DashboardScreen.dart';
 import 'package:flutter/material.dart';
+import 'dart:async';
 import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
+
+import '../../core/state/AuthNotifier.dart';
+import '../../core/service/SpeedDataService.dart';
+import 'package:geolocator/geolocator.dart';
+import '../../shared/model/Incident.dart';
+import 'welcome_screen.dart';
+import 'login_screen.dart';
+import 'register_screen.dart';
+import 'dashboard_simple.dart';
 
 class RaceTrackSpeedBIApp extends StatelessWidget {
   const RaceTrackSpeedBIApp({super.key});
@@ -12,14 +22,28 @@ class RaceTrackSpeedBIApp extends StatelessWidget {
       DeviceOrientation.landscapeLeft,
       DeviceOrientation.landscapeRight,
     ]);
-
-    return MaterialApp(
-      title: 'Race Track Speed BI',
-      debugShowCheckedModeBanner: false,
-      theme: _buildModernRacingTheme(),
-      home: const DashboardScreen(),
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider(create: (_) => AuthNotifier()),
+        Provider(create: (_) => SpeedDataService()),
+      ],
+      child: MaterialApp(
+        title: 'Chronos',
+        debugShowCheckedModeBanner: false,
+        theme: _buildModernRacingTheme(),
+        initialRoute: '/',
+        routes: {
+          '/': (ctx) => const _StartupRouter(),
+          '/welcome': (ctx) => const WelcomeScreen(),
+          '/login': (ctx) => const LoginScreen(),
+          '/register': (ctx) => const RegisterScreen(),
+          // Route wired to a fun dashboard that displays profile + data
+          '/dashboard': (ctx) => const FunDashboard(),
+        },
+      ),
     );
   }
+
 
   ThemeData _buildModernRacingTheme() {
     return ThemeData(
@@ -313,4 +337,473 @@ class RaceTrackSpeedBIApp extends StatelessWidget {
       ),
     );
   }
+
 }
+
+// A playful, colorful dashboard that displays profile info and sample data
+class FunDashboard extends StatefulWidget {
+  const FunDashboard({super.key});
+
+  @override
+  State<FunDashboard> createState() => _FunDashboardState();
+}
+
+class _FunDashboardState extends State<FunDashboard> {
+  double _speedKph = 0.0;
+  Position? _position;
+  Incident? _lastIncident;
+  bool _gpsOnline = false;
+  bool _sensorsOnline = false;
+
+  StreamSubscription? _speedSub;
+  StreamSubscription? _posSub;
+  StreamSubscription? _incSub;
+  StreamSubscription? _gpsSub;
+  StreamSubscription? _sensorsSub;
+
+  @override
+  void initState() {
+    super.initState();
+    // Initialize SpeedDataService and subscribe to streams
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final svc = Provider.of<SpeedDataService>(context, listen: false);
+      svc.initialize();
+
+      _speedSub = svc.speedStream.listen((r) {
+        setState(() {
+          _speedKph = r.speedKph;
+        });
+      });
+
+      _posSub = svc.positionStream.listen((p) {
+        setState(() {
+          _position = p;
+        });
+      });
+
+      _incSub = svc.incidentStream.listen((inc) {
+        setState(() {
+          _lastIncident = inc;
+        });
+        // show alert
+        if (mounted) {
+          final msg = 'Impact detected • ${inc.timestamp.toLocal()}';
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg), backgroundColor: Colors.redAccent));
+        }
+      });
+
+      _gpsSub = svc.gpsStatusStream.listen((v) {
+        setState(() { _gpsOnline = v; });
+      });
+
+      _sensorsSub = svc.sensorsStatusStream.listen((v) {
+        setState(() { _sensorsOnline = v; });
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _speedSub?.cancel();
+    _posSub?.cancel();
+    _incSub?.cancel();
+    _gpsSub?.cancel();
+    _sensorsSub?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final text = theme.textTheme;
+    final auth = Provider.of<AuthNotifier>(context);
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Chronos — Live Dashboard'),
+        centerTitle: true,
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.notifications_none),
+            onPressed: () {},
+          ),
+          IconButton(
+            tooltip: 'Logout',
+            icon: const Icon(Icons.logout_outlined),
+            onPressed: () async {
+              // Stop sensors and clear session
+              final svc = Provider.of<SpeedDataService>(context, listen: false);
+              await svc.dispose();
+              final a = Provider.of<AuthNotifier>(context, listen: false);
+              await a.logout();
+              if (mounted) Navigator.of(context).pushReplacementNamed('/welcome');
+            },
+          ),
+        ],
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () {},
+        child: const Icon(Icons.add),
+      ),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Live speed card
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(18),
+                decoration: BoxDecoration(
+                  color: theme.cardColor,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Current Speed', style: text.titleMedium),
+                          const SizedBox(height: 8),
+                          Text('${_speedKph.toStringAsFixed(1)} km/h', style: text.displaySmall?.copyWith(fontSize: 36, fontWeight: FontWeight.w800)),
+                          const SizedBox(height: 8),
+                          Row(children: [
+                            _StatusDot(label: 'GPS', ok: _gpsOnline),
+                            const SizedBox(width: 8),
+                            _StatusDot(label: 'Sensors', ok: _sensorsOnline),
+                          ])
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Icon(Icons.speed, size: 44, color: theme.colorScheme.primary),
+                        const SizedBox(height: 8),
+                        ElevatedButton.icon(onPressed: () {}, icon: const Icon(Icons.map), label: const Text('Locate'))
+                      ],
+                    )
+                  ],
+                ),
+              ),
+              const SizedBox(height: 18),
+
+              // Profile header
+              _buildProfileHeader(context),
+              const SizedBox(height: 20),
+
+              // Card list (events / sessions)
+              Text('Recent Sessions', style: text.headlineSmall),
+              const SizedBox(height: 12),
+              SizedBox(
+                height: 160,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  children: const [
+                    _EventCard(title: 'Summer Circuit', subtitle: 'San Francisco', tag: '24 Sep', gradientA: Color(0xFF7C3AED), gradientB: Color(0xFF06B6D4)),
+                    SizedBox(width: 12),
+                    _EventCard(title: 'Night Drift', subtitle: 'Monaco', tag: '12 Oct', gradientA: Color(0xFFFB7185), gradientB: Color(0xFFFFD54F)),
+                    SizedBox(width: 12),
+                    _EventCard(title: 'Speed Trials', subtitle: 'Silverstone', tag: '05 Nov', gradientA: Color(0xFF10B981), gradientB: Color(0xFF3B82F6)),
+                  ],
+                ),
+              ),
+
+              const SizedBox(height: 18),
+              Text('Insights', style: text.headlineSmall),
+              const SizedBox(height: 12),
+              _InsightTile(title: 'Weekly Distance', subtitle: '342 km', icon: Icons.timeline, color: theme.colorScheme.secondary),
+              const SizedBox(height: 8),
+              _InsightTile(title: 'Best Lap', subtitle: '1:32.45', icon: Icons.speed, color: theme.colorScheme.primary),
+
+              const SizedBox(height: 36),
+
+              // Last incident
+              if (_lastIncident != null) ...[
+                Text('Last Incident', style: text.headlineSmall),
+                const SizedBox(height: 8),
+                Card(
+                  color: Colors.red.shade900,
+                  child: ListTile(
+                    title: Text('Impact • ${_lastIncident!.timestamp.toLocal()}'),
+                    subtitle: Text('Speed: ${( _lastIncident!.speedMps * 3.6).toStringAsFixed(1)} km/h • AccMag: ${_lastIncident!.accMagnitude.toStringAsFixed(2)}'),
+                    trailing: IconButton(icon: const Icon(Icons.open_in_new), onPressed: () {}),
+                  ),
+                ),
+              ],
+
+              const SizedBox(height: 18),
+
+              // GPS position
+              Text('Position', style: text.titleMedium),
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(color: theme.cardColor, borderRadius: BorderRadius.circular(12)),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(_position != null ? '${_position!.latitude.toStringAsFixed(5)}, ${_position!.longitude.toStringAsFixed(5)}' : 'No fix', style: text.bodyMedium),
+                    Text(_position != null ? 'Alt ${_position!.altitude.toStringAsFixed(1)} m' : '', style: text.bodySmall),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildProfileHeader(BuildContext context) {
+    final theme = Theme.of(context);
+    final auth = Provider.of<AuthNotifier>(context);
+    final username = auth.user ?? 'Guest';
+    return Container(
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          colors: [Color(0xFF111827), Color(0xFF0F172A)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: [
+          BoxShadow(color: Colors.black.withOpacity(0.5), blurRadius: 12, offset: const Offset(0, 6)),
+        ],
+      ),
+      padding: const EdgeInsets.all(16),
+      child: Row(
+        children: [
+          // Avatar with ring
+          Container(
+            width: 76,
+            height: 76,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: const LinearGradient(colors: [Color(0xFFFFD54F), Color(0xFFFB7185)]),
+              boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.4), blurRadius: 6, offset: const Offset(0,4))],
+            ),
+            child: CircleAvatar(
+              radius: 34,
+              backgroundImage: const NetworkImage('https://picsum.photos/200'),
+            ),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(username, style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700)),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    const Icon(Icons.location_on_outlined, size: 16, color: Colors.white70),
+                    const SizedBox(width: 6),
+                    Text(_position != null ? '${_position!.latitude.toStringAsFixed(3)}, ${_position!.longitude.toStringAsFixed(3)}' : 'No GPS fix', style: theme.textTheme.bodyMedium),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    ElevatedButton.icon(
+                      onPressed: () {},
+                      icon: const Icon(Icons.person_add_alt_1, size: 16),
+                      label: const Text('Follow'),
+                      style: ElevatedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton(
+                      onPressed: () {},
+                      child: const Text('Message'),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        side: BorderSide(color: theme.dividerColor),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    // Logout small button inside header for convenience
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final svc = Provider.of<SpeedDataService>(context, listen: false);
+                        await svc.dispose();
+                        final a = Provider.of<AuthNotifier>(context, listen: false);
+                        await a.logout();
+                        if (mounted) Navigator.of(context).pushReplacementNamed('/welcome');
+                      },
+                      icon: const Icon(Icons.logout, size: 16),
+                      label: const Text('Logout'),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        side: BorderSide(color: theme.dividerColor),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                    ),
+                  ],
+                )
+              ],
+            ),
+          )
+        ],
+      ),
+    );
+  }
+}
+
+class _StatCard extends StatelessWidget {
+  final String title;
+  final String value;
+  final Color colorA;
+  final Color colorB;
+  const _StatCard({required this.title, required this.value, required this.colorA, required this.colorB});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 110,
+      decoration: BoxDecoration(
+        gradient: LinearGradient(colors: [colorA, colorB]),
+        borderRadius: BorderRadius.circular(14),
+        boxShadow: [BoxShadow(color: colorA.withOpacity(0.25), blurRadius: 12, offset: const Offset(0,6))],
+      ),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(title, style: const TextStyle(color: Colors.white70, fontSize: 14, fontWeight: FontWeight.w600)),
+          Text(value, style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w800)),
+        ],
+      ),
+    );
+  }
+}
+
+class _EventCard extends StatelessWidget {
+  final String title;
+  final String subtitle;
+  final String tag;
+  final Color gradientA;
+  final Color gradientB;
+  const _EventCard({required this.title, required this.subtitle, required this.tag, required this.gradientA, required this.gradientB});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 260,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(14),
+        gradient: LinearGradient(colors: [gradientA, gradientB]),
+        boxShadow: [BoxShadow(color: gradientA.withOpacity(0.25), blurRadius: 12, offset: const Offset(0,6))],
+      ),
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(tag, style: const TextStyle(color: Colors.white70, fontWeight: FontWeight.w700)),
+              CircleAvatar(radius: 14, backgroundColor: Colors.white24, child: const Icon(Icons.bookmark_outline, color: Colors.white, size: 16)),
+            ],
+          ),
+          const Spacer(),
+          Text(title, style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 6),
+          Text(subtitle, style: const TextStyle(color: Colors.white70)),
+        ],
+      ),
+    );
+  }
+}
+
+class _InsightTile extends StatelessWidget {
+  final String title;
+  final String subtitle;
+  final IconData icon;
+  final Color color;
+  const _InsightTile({required this.title, required this.subtitle, required this.icon, required this.color});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      tileColor: Theme.of(context).cardColor,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      leading: CircleAvatar(backgroundColor: color.withOpacity(0.2), child: Icon(icon, color: color)),
+      title: Text(title, style: Theme.of(context).textTheme.titleMedium),
+      subtitle: Text(subtitle, style: Theme.of(context).textTheme.bodyMedium),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () {},
+    );
+  }
+}
+
+class _StatusDot extends StatelessWidget {
+  final String label;
+  final bool ok;
+  const _StatusDot({required this.label, required this.ok});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Container(
+          width: 10,
+          height: 10,
+          decoration: BoxDecoration(
+            color: ok ? Colors.greenAccent : Colors.redAccent,
+            shape: BoxShape.circle,
+            boxShadow: [BoxShadow(color: (ok ? Colors.greenAccent : Colors.redAccent).withOpacity(0.3), blurRadius: 6, offset: const Offset(0,2))],
+          ),
+        ),
+        const SizedBox(width: 6),
+        Text(label, style: Theme.of(context).textTheme.bodySmall),
+      ],
+    );
+  }
+}
+
+class _StartupRouter extends StatefulWidget {
+  const _StartupRouter();
+
+  @override
+  State<_StartupRouter> createState() => _StartupRouterState();
+}
+
+class _StartupRouterState extends State<_StartupRouter> {
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _restore();
+  }
+
+  Future<void> _restore() async {
+    final auth = Provider.of<AuthNotifier>(context, listen: false);
+    await auth.restore();
+    if (!mounted) return;
+    setState(() { _loading = false; });
+    if (auth.isAuthenticated) {
+      Navigator.of(context).pushReplacementNamed('/dashboard');
+    } else {
+      Navigator.of(context).pushReplacementNamed('/welcome');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(
+        child: _loading ? const CircularProgressIndicator() : const SizedBox.shrink(),
+      ),
+    );
+  }
+}
+ 
