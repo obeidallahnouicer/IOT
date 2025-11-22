@@ -45,5 +45,17 @@
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+
+	<!-- Location usage descriptions required for GPS-based speed tracking -->
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Chronos needs access to your location to measure speed while using the app.</string>
+	<!-- If you require background location updates, add NSLocationAlwaysAndWhenInUseUsageDescription -->
+	<!--
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Chronos needs background location access to continue measuring speed while the app is in the background.</string>
+	-->
+	<!-- Camera usage description -->
+	<key>NSCameraUsageDescription</key>
+	<string>Chronos needs access to the camera to capture images for analysis.</string>
 </dict>
 </plist>
