@@ -1,527 +1,258 @@
 import 'dart:async';
 import 'dart:math';
 
-import 'package:chronos/core/service/ApiManager.dart';
-import 'package:chronos/shared/model/LaneStats.dart';
-import 'package:chronos/shared/model/SpeedData.dart';
-import 'package:chronos/shared/model/SpeedStats.dart';
-import 'package:chronos/shared/state/ApiConnectionState.dart';
-import 'package:chronos/shared/state/ApiEndpoint.dart';
-import 'package:chronos/shared/state/Lane.dart';
-import 'package:chronos/shared/state/ServiceState.dart';
 import 'package:flutter/foundation.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:sensors_plus/sensors_plus.dart';
 
+import '../../shared/model/SpeedReading.dart';
+import '../../shared/model/Incident.dart';
+import '../../shared/model/SpeedData.dart';
+import '../../shared/model/SpeedStats.dart';
+import '../../shared/model/LaneStats.dart';
+import '../../shared/state/Lane.dart';
+
+/// LocalSensorService
+/// - Reads GPS (geolocator) and device sensors (accelerometer, gyroscope)
+/// - Computes current speed (prefers GPS speed when available)
+/// - Detects incidents (sudden acceleration/impact)
+/// - Exposes streams for UI consumption
 class SpeedDataService {
   static final SpeedDataService _instance = SpeedDataService._internal();
-
   factory SpeedDataService() => _instance;
-
   SpeedDataService._internal();
 
-  // Core data storage
+  // Streams
+  final StreamController<SpeedReading> _speedController = StreamController.broadcast();
+  final StreamController<Position> _positionController = StreamController.broadcast();
+  final StreamController<Incident> _incidentController = StreamController.broadcast();
+  final StreamController<bool> _gpsStatusController = StreamController.broadcast();
+  final StreamController<bool> _sensorsStatusController = StreamController.broadcast();
+
+  Stream<SpeedReading> get speedStream => _speedController.stream;
+  Stream<Position> get positionStream => _positionController.stream;
+  Stream<Incident> get incidentStream => _incidentController.stream;
+  Stream<bool> get gpsStatusStream => _gpsStatusController.stream;
+  Stream<bool> get sensorsStatusStream => _sensorsStatusController.stream;
+
+  // Legacy compatibility: keep a list of SpeedData for UI and tests
   final List<SpeedData> _speedData = [];
-  final StreamController<List<SpeedData>> _dataController =
-      StreamController<List<SpeedData>>.broadcast();
+  final StreamController<List<SpeedData>> _dataController = StreamController<List<SpeedData>>.broadcast();
 
-  // Service state management
-  ServiceState _serviceState = ServiceState.uninitialized;
-  ApiConnectionState _connectionState = ApiConnectionState.unknown;
-
-  // Timers and managers
-  Timer? _fetchTimer;
-  Timer? _healthCheckTimer;
-  Timer? _reconnectTimer;
-  final ApiManager _apiManager = ApiManager();
-
-  // Configuration constants
-  static const int _maxRecords = 1000;
-  static const Duration _fetchInterval = Duration(seconds: 1);
-  static const Duration _healthCheckInterval = Duration(seconds: 30);
-  static const Duration _reconnectInterval = Duration(seconds: 5);
-  static const int _maxRetryAttempts = 3;
-
-  // Error handling
-  int _consecutiveErrors = 0;
-  DateTime? _lastSuccessfulFetch;
-  String? _lastError;
-
-  // Public getters
   Stream<List<SpeedData>> get dataStream => _dataController.stream;
 
-  List<SpeedData> get allSpeedData => List.unmodifiable(_speedData);
-
-  ServiceState get serviceState => _serviceState;
-
-  ApiConnectionState get connectionState => _connectionState;
-
-  bool get isHealthy => _connectionState == ApiConnectionState.connected;
-
-  bool get isInitialized => _serviceState != ServiceState.uninitialized;
-
-  String? get lastError => _lastError;
-
-  DateTime? get lastSuccessfulFetch => _lastSuccessfulFetch;
-
-  /// Initialize the service with proper error handling and state management
-  Future<void> initialize() async {
-    if (_serviceState == ServiceState.disposed) {
-      throw StateError('Cannot initialize a disposed service');
-    }
-
-    if (_serviceState != ServiceState.uninitialized) {
-      debugPrint('SpeedDataService is already initialized');
-      return;
-    }
-
-    _updateServiceState(ServiceState.initializing);
-    _clearError();
-
-    try {
-      debugPrint('Initializing SpeedDataService...');
-
-      // In debug mode, use test data
-      if (kDebugMode) {
-        await _initializeDebugMode();
-        return;
-      }
-
-      // Production mode - check API health first
-      await _checkApiHealthWithRetry();
-
-      if (_connectionState != ApiConnectionState.connected) {
-        throw Exception('Failed to establish API connection');
-      }
-
-      // Fetch initial data
-      await _fetchInitialData();
-
-      // Start services
-      _startPeriodicFetching();
-      _startHealthCheck();
-
-      _updateServiceState(ServiceState.running);
-      _lastSuccessfulFetch = DateTime.now();
-
-      debugPrint(
-        'SpeedDataService initialized successfully with ${_speedData.length} records',
-      );
-    } catch (e) {
-      _handleError('Initialization failed', e);
-      _updateServiceState(ServiceState.error);
-      rethrow;
-    }
+  /// Add a SpeedData record from other services (compatibility with older UI)
+  void addLocalSpeedData(SpeedData s) {
+    if (_speedData.isNotEmpty && _speedData.last.id == s.id) return;
+    _speedData.add(s);
+    if (_speedData.length > 1000) _speedData.removeAt(0);
+    _dataController.add(List.unmodifiable(_speedData));
   }
 
-  /// Initialize debug mode with simulated data
-  Future<void> _initializeDebugMode() async {
-    debugPrint('Debug mode: Using simulated data');
-    _updateConnectionState(ApiConnectionState.connected);
-
-    // Generate some initial test data
-    for (int i = 0; i < 10; i++) {
-      _speedData.add(_generateTestSpeedData());
-    }
-
-    _dataController.add(List.from(_speedData));
-    _startDebugPeriodicFetching();
-    _updateServiceState(ServiceState.running);
-    _lastSuccessfulFetch = DateTime.now();
-  }
-
-  /// Check API health with retry mechanism
-  Future<void> _checkApiHealthWithRetry() async {
-    _updateConnectionState(ApiConnectionState.reconnecting);
-
-    for (int attempt = 1; attempt <= _maxRetryAttempts; attempt++) {
-      try {
-        debugPrint('Checking API health (attempt $attempt/$_maxRetryAttempts)');
-
-        final isHealthy = await _apiManager.checkApiHealth();
-
-        if (isHealthy) {
-          _updateConnectionState(ApiConnectionState.connected);
-          _consecutiveErrors = 0;
-          return;
-        } else {
-          throw Exception('API health check failed');
-        }
-      } catch (e) {
-        debugPrint('API health check attempt $attempt failed: $e');
-
-        if (attempt == _maxRetryAttempts) {
-          _updateConnectionState(ApiConnectionState.disconnected);
-          throw Exception(
-            'API is unreachable after $_maxRetryAttempts attempts',
-          );
-        }
-
-        // Wait before retry
-        await Future.delayed(Duration(seconds: attempt * 2));
-      }
-    }
-  }
-
-  /// Fetch initial data from API
-  Future<void> _fetchInitialData() async {
-    try {
-      final initialData = await _apiManager.fetchSpeedDataList(
-        ApiEndpoint.record,
-      );
-
-      _speedData.clear();
-      _speedData.addAll(initialData);
-      _maintainDataLimit();
-
-      _dataController.add(List.from(_speedData));
-    } catch (e) {
-      throw Exception('Failed to fetch initial data: $e');
-    }
-  }
-
-  /// Start periodic data fetching for production
-  void _startPeriodicFetching() {
-    _fetchTimer?.cancel();
-    _fetchTimer = Timer.periodic(
-      _fetchInterval,
-      (_) => _fetchSpeedDataWithRetry(),
-    );
-    debugPrint(
-      'Started periodic fetching every ${_fetchInterval.inSeconds} seconds',
-    );
-  }
-
-  /// Start periodic data fetching for debug mode
-  void _startDebugPeriodicFetching() {
-    if (!kDebugMode) {
-      throw StateError('Debug fetching is only available in debug mode');
-    }
-
-    _fetchTimer?.cancel();
-    _fetchTimer = Timer.periodic(_fetchInterval, (_) {
-      final newData = _generateTestSpeedData();
-      _speedData.add(newData);
-      _maintainDataLimit();
-      _dataController.add(List.from(_speedData));
-    });
-    debugPrint('Started debug periodic fetching');
-  }
-
-  /// Start periodic health checks
-  void _startHealthCheck() {
-    if (kDebugMode) return; // Skip health checks in debug mode
-
-    _healthCheckTimer?.cancel();
-    _healthCheckTimer = Timer.periodic(
-      _healthCheckInterval,
-      (_) => _performHealthCheck(),
-    );
-    debugPrint(
-      'Started periodic health checks every ${_healthCheckInterval.inSeconds} seconds',
-    );
-  }
-
-  /// Perform health check
-  Future<void> _performHealthCheck() async {
-    if (_serviceState == ServiceState.disposed) return;
-
-    try {
-      final isHealthy = await _apiManager.checkApiHealth();
-
-      if (isHealthy && _connectionState != ApiConnectionState.connected) {
-        _updateConnectionState(ApiConnectionState.connected);
-        _consecutiveErrors = 0;
-
-        // Resume fetching if it was paused
-        if (_serviceState == ServiceState.paused) {
-          _updateServiceState(ServiceState.running);
-          _startPeriodicFetching();
-        }
-      } else if (!isHealthy &&
-          _connectionState == ApiConnectionState.connected) {
-        _updateConnectionState(ApiConnectionState.disconnected);
-        _handleConnectionLoss();
-      }
-    } catch (e) {
-      debugPrint('Health check failed: $e');
-      if (_connectionState == ApiConnectionState.connected) {
-        _updateConnectionState(ApiConnectionState.disconnected);
-        _handleConnectionLoss();
-      }
-    }
-  }
-
-  /// Handle connection loss
-  void _handleConnectionLoss() {
-    debugPrint(
-      'Connection lost, pausing service and starting reconnection attempts',
-    );
-    _updateServiceState(ServiceState.paused);
-    _stopPeriodicFetching();
-    _startReconnectionAttempts();
-  }
-
-  /// Start reconnection attempts
-  void _startReconnectionAttempts() {
-    _reconnectTimer?.cancel();
-    _reconnectTimer = Timer.periodic(_reconnectInterval, (_) async {
-      if (_serviceState == ServiceState.disposed) {
-        _reconnectTimer?.cancel();
-        return;
-      }
-
-      try {
-        await _checkApiHealthWithRetry();
-
-        if (_connectionState == ApiConnectionState.connected) {
-          _reconnectTimer?.cancel();
-          _updateServiceState(ServiceState.running);
-          _startPeriodicFetching();
-          debugPrint('Reconnection successful, resuming service');
-        }
-      } catch (e) {
-        debugPrint('Reconnection attempt failed: $e');
-      }
-    });
-  }
-
-  /// Fetch speed data with retry logic
-  Future<void> _fetchSpeedDataWithRetry() async {
-    if (_serviceState != ServiceState.running) return;
-    if (_connectionState != ApiConnectionState.connected) return;
-
-    try {
-      final speedData = await _apiManager.fetchLastSpeedData();
-
-      // Check for duplicate data
-      if (_speedData.isNotEmpty && _speedData.last.id == speedData.id) {
-        return;
-      }
-
-      _speedData.add(speedData);
-      _maintainDataLimit();
-      _dataController.add(List.from(_speedData));
-
-      _consecutiveErrors = 0;
-      _lastSuccessfulFetch = DateTime.now();
-      _clearError();
-    } catch (e) {
-      _consecutiveErrors++;
-      _handleError('Fetch failed', e);
-
-      // If too many consecutive errors, mark as disconnected
-      if (_consecutiveErrors >= _maxRetryAttempts) {
-        _updateConnectionState(ApiConnectionState.disconnected);
-        _handleConnectionLoss();
-      }
-    }
-  }
-
-  /// Maintain data limit by removing old records
-  void _maintainDataLimit() {
-    if (_speedData.length > _maxRecords) {
-      _speedData.removeRange(0, _speedData.length - _maxRecords);
-    }
-  }
-
-  /// Generate test speed data (only available in debug mode)
-  SpeedData _generateTestSpeedData() {
-    if (!kDebugMode) {
-      throw StateError('Test data generation is only available in debug mode');
-    }
-
-    final random = Random();
-    final lane = Lane.values[random.nextInt(Lane.values.length)];
-    final speed = 20 + random.nextDouble() * 100; // Speed between 20 and 120
-
-    return SpeedData(
-      id: DateTime.now().millisecondsSinceEpoch + random.nextInt(1000),
-      sensorName: 'Test Sensor ${random.nextInt(3) + 1}',
-      lane: lane,
-      speed: speed,
-      createdAt: DateTime.now(),
-    );
-  }
-
-  /// Stop periodic fetching
-  void _stopPeriodicFetching() {
-    _fetchTimer?.cancel();
-    _fetchTimer = null;
-    debugPrint('Stopped periodic fetching');
-  }
-
-  /// Pause the service
-  void pause() {
-    if (_serviceState == ServiceState.running) {
-      _updateServiceState(ServiceState.paused);
-      _stopPeriodicFetching();
-      debugPrint('SpeedDataService paused');
-    }
-  }
-
-  /// Resume the service
-  void resume() {
-    // In debug mode, always resume
-    if (kDebugMode) {
-      if (_serviceState != ServiceState.running) {
-        _updateServiceState(ServiceState.running);
-        _startDebugPeriodicFetching();
-        debugPrint('SpeedDataService resumed in debug mode');
-      }
-      return;
-    } else {
-      // In production, only resume if connected
-      if (_serviceState == ServiceState.paused &&
-          _connectionState == ApiConnectionState.connected) {
-        _updateServiceState(ServiceState.running);
-        _startPeriodicFetching();
-        debugPrint('SpeedDataService resumed');
-      } else if (_connectionState != ApiConnectionState.connected) {
-        debugPrint('Cannot resume: API is not connected');
-        _handleConnectionLoss();
-      }
-    }
-  }
-
-  /// Update service state and notify if needed
-  void _updateServiceState(ServiceState newState) {
-    if (_serviceState != newState) {
-      final oldState = _serviceState;
-      _serviceState = newState;
-      debugPrint('Service state changed: $oldState → $newState');
-    }
-  }
-
-  /// Update connection state
-  void _updateConnectionState(ApiConnectionState newState) {
-    if (_connectionState != newState) {
-      final oldState = _connectionState;
-      _connectionState = newState;
-      debugPrint('Connection state changed: $oldState → $newState');
-    }
-  }
-
-  /// Handle errors with proper logging
-  void _handleError(String context, dynamic error) {
-    _lastError = '$context: $error';
-    debugPrint('❌ $_lastError');
-  }
-
-  /// Clear error state
-  void _clearError() {
-    _lastError = null;
-  }
-
-  /// Get overall speed statistics
+  /// Basic stats computation (compat layer)
   SpeedStats getOverallStats({DateTime? since}) {
-    final data = _getFilteredData(since: since);
-
-    if (data.isEmpty) {
-      return SpeedStats(
-        maxSpeed: 0,
-        avgSpeed: 0,
-        minSpeed: 0,
-        totalRecords: 0,
-        numberOfSensors: 0,
-      );
-    }
-
+    final data = since == null ? _speedData : _speedData.where((d) => d.createdAt.isAfter(since)).toList();
+    if (data.isEmpty) return SpeedStats(maxSpeed: 0, avgSpeed: 0, minSpeed: 0, totalRecords: 0, numberOfSensors: 0);
     final speeds = data.map((e) => e.speed).toList();
-    final maxSpeed = speeds.reduce((a, b) => a > b ? a : b);
-    final minSpeed = speeds.reduce((a, b) => a < b ? a : b);
-    final avgSpeed = speeds.reduce((a, b) => a + b) / speeds.length;
-
-    final fastestRecord = data.reduce((a, b) => a.speed > b.speed ? a : b);
-
-    final int numberOfSensors = data.map((e) => e.sensorName).toSet().length;
-
-    return SpeedStats(
-      maxSpeed: maxSpeed,
-      avgSpeed: avgSpeed,
-      minSpeed: minSpeed,
-      totalRecords: data.length,
-      fastestLane: fastestRecord.lane,
-      numberOfSensors: numberOfSensors,
-    );
+    final maxSpeed = speeds.reduce((a,b) => a>b?a:b);
+    final minSpeed = speeds.reduce((a,b) => a<b?a:b);
+    final avg = speeds.reduce((a,b) => a+b)/speeds.length;
+    final fastest = data.reduce((a,b) => a.speed>b.speed?a:b);
+    final sensors = data.map((e) => e.sensorName).toSet().length;
+    return SpeedStats(maxSpeed: maxSpeed, avgSpeed: avg, minSpeed: minSpeed, totalRecords: data.length, fastestLane: fastest.lane, numberOfSensors: sensors);
   }
 
-  List<String> getAllSensorNames() {
-    return _speedData.map((e) => e.sensorName).toSet().toList();
-  }
-
-  /// Get statistics for each lane
   List<LaneStats> getLaneStats({DateTime? since}) {
-    final data = _getFilteredData(since: since);
-
+    final data = since == null ? _speedData : _speedData.where((d) => d.createdAt.isAfter(since)).toList();
     return Lane.values.map((lane) {
       final laneData = data.where((d) => d.lane == lane).toList();
-
-      if (laneData.isEmpty) {
-        return LaneStats(
-          lane: lane,
-          maxSpeed: 0,
-          avgSpeed: 0,
-          minSpeed: 0,
-          recordCount: 0,
-          recentData: [],
-        );
-      }
-
+      if (laneData.isEmpty) return LaneStats(lane: lane, maxSpeed: 0, avgSpeed: 0, minSpeed: 0, recordCount: 0, recentData: []);
       final speeds = laneData.map((e) => e.speed).toList();
-      final maxSpeed = speeds.reduce((a, b) => a > b ? a : b);
-      final minSpeed = speeds.reduce((a, b) => a < b ? a : b);
-      final avgSpeed = speeds.reduce((a, b) => a + b) / speeds.length;
-
-      laneData.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-
-      return LaneStats(
-        lane: lane,
-        maxSpeed: maxSpeed,
-        avgSpeed: avgSpeed,
-        minSpeed: minSpeed,
-        recordCount: laneData.length,
-        recentData: laneData.take(10).toList(),
-      );
+      final maxS = speeds.reduce((a,b) => a>b?a:b);
+      final minS = speeds.reduce((a,b) => a<b?a:b);
+      final avgS = speeds.reduce((a,b) => a+b)/speeds.length;
+      laneData.sort((a,b) => b.createdAt.compareTo(a.createdAt));
+      return LaneStats(lane: lane, maxSpeed: maxS, avgSpeed: avgS, minSpeed: minS, recordCount: laneData.length, recentData: laneData.take(10).toList());
     }).toList();
   }
 
-  /// Filter speed data based on date
-  List<SpeedData> _getFilteredData({DateTime? since}) {
-    if (since == null) return _speedData;
-    return _speedData.where((d) => d.createdAt.isAfter(since)).toList();
+  List<String> getAllSensorNames() => _speedData.map((e)=>e.sensorName).toSet().toList();
+
+  /// Pause/resume compatibility
+  void pause() {
+    // no-op for local-only service
   }
 
-  /// Get recent data by lane
+  void resume() {
+    // no-op for local-only service
+  }
+
+  // Last known values
+  SpeedReading? lastReading;
+  Position? lastPosition;
+
+  // Internal subscriptions
+  StreamSubscription<Position>? _positionSub;
+  StreamSubscription<AccelerometerEvent>? _accSub;
+  StreamSubscription<GyroscopeEvent>? _gyroSub;
+
+  // Incident log (in-memory; UI/storage layer can persist if needed)
+  final List<Incident> _incidents = [];
+
+  // Configuration
+  final double impactThreshold = 18.0; // m/s^2 magnitude threshold for impact
+  final int maxIncidentLog = 500;
+
+  /// Start sensors and GPS streams
+  Future<void> initialize() async {
+    // Request location permission
+    LocationPermission permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) {
+      permission = await Geolocator.requestPermission();
+    }
+
+    final gpsAvailable = permission == LocationPermission.always ||
+        permission == LocationPermission.whileInUse;
+    _gpsStatusController.add(gpsAvailable);
+
+    if (gpsAvailable) {
+      _positionSub = Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.bestForNavigation,
+          distanceFilter: 0,
+          timeLimit: Duration(seconds: 5),
+        ),
+      ).listen(_onPosition);
+    }
+
+    // Sensors
+    _sensorsStatusController.add(true);
+
+    _accSub = accelerometerEvents.listen(_onAccelerometer);
+    _gyroSub = gyroscopeEvents.listen((_) {});
+  }
+
+  void _onPosition(Position p) {
+    lastPosition = p;
+    _positionController.add(p);
+
+    final gpsSpeed = p.speed; // in m/s
+    final speedKph = gpsSpeed * 3.6;
+
+    final reading = SpeedReading(
+      timestamp: DateTime.now(),
+      speedMps: gpsSpeed,
+      speedKph: speedKph,
+      latitude: p.latitude,
+      longitude: p.longitude,
+      source: SpeedSource.gps,
+    );
+
+    lastReading = reading;
+    _speedController.add(reading);
+    // Also add compatibility SpeedData (speed in km/h)
+    try {
+      final sd = SpeedData(
+        id: DateTime.now().millisecondsSinceEpoch,
+        sensorName: 'Device GPS',
+        lane: Lane.Left,
+        speed: speedKph,
+        createdAt: DateTime.now(),
+      );
+      addLocalSpeedData(sd);
+    } catch (_) {}
+  }
+
+  double _lastAccMagnitude = 0.0;
+  DateTime? _lastAccTimestamp;
+
+  void _onAccelerometer(AccelerometerEvent e) {
+    final mag = sqrt(e.x * e.x + e.y * e.y + e.z * e.z);
+    final now = DateTime.now();
+
+    // Compute delta magnitude to detect impact
+    if (_lastAccTimestamp != null) {
+      final dt = now.difference(_lastAccTimestamp!).inMilliseconds / 1000.0;
+      if (dt > 0) {
+        final delta = (mag - _lastAccMagnitude).abs() / dt; // approximate jerk
+
+        if (mag > impactThreshold || delta > impactThreshold) {
+          _registerIncident(mag, delta, now);
+        }
+      }
+    }
+
+    _lastAccMagnitude = mag;
+    _lastAccTimestamp = now;
+
+    // If no GPS speed available, compute an approximate speed using accelerometer integration is noisy.
+    // We'll not integrate here; instead, if GPS missing, emit a reading with source=sensor and speed 0.
+    if (lastReading == null || lastReading!.source == SpeedSource.sensor) {
+      final reading = SpeedReading(
+        timestamp: now,
+        speedMps: lastReading?.speedMps ?? 0.0,
+        speedKph: (lastReading?.speedMps ?? 0.0) * 3.6,
+        latitude: lastPosition?.latitude,
+        longitude: lastPosition?.longitude,
+        source: SpeedSource.sensor,
+        accMagnitude: mag,
+      );
+
+      lastReading = reading;
+      _speedController.add(reading);
+      // compatibility
+      try {
+        final sd = SpeedData(
+          id: DateTime.now().millisecondsSinceEpoch,
+          sensorName: 'Device Sensor',
+          lane: Lane.Left,
+          speed: reading.speedKph,
+          createdAt: DateTime.now(),
+        );
+        addLocalSpeedData(sd);
+      } catch (_) {}
+    }
+  }
+
+  void _registerIncident(double mag, double delta, DateTime when) {
+    final incident = Incident(
+      id: when.millisecondsSinceEpoch.toString(),
+      timestamp: when,
+      speedMps: lastReading?.speedMps ?? 0.0,
+      latitude: lastPosition?.latitude,
+      longitude: lastPosition?.longitude,
+      accMagnitude: mag,
+      accDelta: delta,
+    );
+
+    _incidents.insert(0, incident);
+    if (_incidents.length > maxIncidentLog) {
+      _incidents.removeLast();
+    }
+
+    _incidentController.add(incident);
+  }
+
+  List<Incident> get incidents => List.unmodifiable(_incidents);
+
+  // Compatibility getters used by tests
+  List<SpeedData> get allSpeedData => _speedData;
+
   List<SpeedData> getRecentDataByLane(Lane lane, {int limit = 50}) {
     final laneData = _speedData.where((d) => d.lane == lane).toList();
     laneData.sort((a, b) => b.createdAt.compareTo(a.createdAt));
     return laneData.take(limit).toList();
   }
 
-  /// Dispose the service and clean up resources
-  void dispose() {
-    if (_serviceState == ServiceState.disposed) return;
+  Future<void> dispose() async {
+    await _positionSub?.cancel();
+    await _accSub?.cancel();
+    await _gyroSub?.cancel();
 
-    debugPrint('Disposing SpeedDataService...');
-
-    _updateServiceState(ServiceState.disposed);
-
-    // Cancel all timers
-    _fetchTimer?.cancel();
-    _healthCheckTimer?.cancel();
-    _reconnectTimer?.cancel();
-
-    // Close streams
-    _dataController.close();
-
-    // Clear data
-    _speedData.clear();
-
-    // Reset state
-    _consecutiveErrors = 0;
-    _lastSuccessfulFetch = null;
-    _lastError = null;
-    _updateConnectionState(ApiConnectionState.unknown);
-
-    debugPrint('SpeedDataService disposed successfully');
+    await _speedController.close();
+    await _positionController.close();
+    await _incidentController.close();
+    await _gpsStatusController.close();
+    await _sensorsStatusController.close();
   }
 }
